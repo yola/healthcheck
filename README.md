@@ -94,6 +94,16 @@ Using the Django app:
 }
 ```
 
+Sharing checks between threads
+------------------------------
+
+One check object may be reused by several threads, for example a module level
+`DjangoDBsHealthCheck` used by a status view. `run()` publishes its result in
+one step, so a concurrent read of `is_ok`, `details` or `as_dict()` returns
+either the result of the previous run or the result of the new one, and never
+a run which is still in progress. Until the first `run()` has finished, these
+attributes raise `RuntimeError`, as they always did.
+
 Running Tests
 -------------
 
