@@ -1,3 +1,5 @@
+import threading
+
 from healthcheck.utils import file_exists
 
 
@@ -24,6 +26,9 @@ class HealthCheck(object):
 
         self._ok = None
         self._details = {}
+        # Guards _ok and _details, so that a check shared between threads
+        # never exposes the state of a run which is still in progress.
+        self._lock = threading.RLock()
 
     def run(self):
         """If you create your own HealthCheck, it should implement .run()
@@ -33,23 +38,38 @@ class HealthCheck(object):
             (self.__class__.__name__,)
         )
 
+    def _set_result(self, ok, details):
+        """Publish the outcome of a run in a single step.
+
+        A run should collect its result locally and publish it once through
+        this method: readers then see either the previous result or the new
+        one, never a run which is half done.
+        """
+        with self._lock:
+            self._ok = ok
+            self._details = details
+
+    def _get_result(self):
+        """Return the (is_ok, details) pair of the last finished run."""
+        with self._lock:
+            if self._ok is None:
+                raise RuntimeError(
+                    'You must call .run() first. And your run() must '
+                    'set self._ok and self._details properties')
+            return self._ok, self._details
+
     @property
     def is_ok(self):
-        if self._ok is None:
-            raise RuntimeError(
-                'You must call .run() first. And your run() must '
-                'set self._ok and self._details properties')
-        return self._ok
+        return self._get_result()[0]
 
     @property
     def details(self):
-        # Just to verify that .run() is called.
-        self.is_ok
-        return self._details
+        return self._get_result()[1]
 
     def as_dict(self):
-        return {'status': 'ok' if self.is_ok else 'FAILED',
-                'details': self.details}
+        ok, details = self._get_result()
+        return {'status': 'ok' if ok else 'FAILED',
+                'details': details}
 
 
 class ListHealthCheck(HealthCheck):
@@ -70,15 +90,19 @@ class ListHealthCheck(HealthCheck):
 
 
     def run(self):
-        self._ok = True
-        self._details = {}
+        ok = True
+        details = {}
 
         for item in self.kwarg_items or self.items:
             item_ok, item_details = self.check_item(item)
             if not item_ok:
-                self._ok = False
+                ok = False
 
-            self._details.update(item_details)
+            details.update(item_details)
+
+        # Publish the whole result at once: a reader on another thread must
+        # not see "ok" with no details while the items are still checked.
+        self._set_result(ok, details)
 
     def check_item(self, item):
         """ This is called to check each item. It must return the following:

@@ -1,4 +1,5 @@
 import errno
+import threading
 from tempfile import NamedTemporaryFile
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -132,6 +133,95 @@ class TestListHealthCheck(TestCase):
         check.check_item = lambda item: (False if item == 2 else True, {})
         check.run()
         self.assertEqual(check.is_ok, False)
+
+
+class BlockingListHealthCheck(ListHealthCheck):
+    """Check whose run() stops inside the first item until it is released."""
+    check_id = 'blocking'
+    failing_items = ('second',)
+
+    def __init__(self, items=('first', 'second')):
+        super(BlockingListHealthCheck, self).__init__(items=list(items))
+        self.block = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def check_item(self, item):
+        if item == 'first' and self.block:
+            self.entered.set()
+            self.release.wait(5)
+
+        ok = item not in self.failing_items
+        return ok, {item: 'ok' if ok else 'FAILED'}
+
+
+class TestListHealthCheckThreadSafety(TestCase):
+    """A check object may be shared between threads (see issue #27)."""
+
+    def start_run(self, check):
+        check.entered.clear()
+        check.release.clear()
+        check.block = True
+        thread = threading.Thread(target=check.run)
+        thread.start()
+        self.assertTrue(check.entered.wait(5), 'run() did not start')
+        return thread
+
+    def test_no_result_until_the_first_run_finishes(self):
+        check = BlockingListHealthCheck()
+        thread = self.start_run(check)
+        try:
+            # Reporting "ok" here (as the old code did) tells a health
+            # endpoint the service is fine before anything was checked.
+            with self.assertRaises(RuntimeError):
+                check.is_ok
+            with self.assertRaises(RuntimeError):
+                check.as_dict()
+        finally:
+            check.release.set()
+            thread.join()
+
+        self.assertFalse(check.is_ok)
+        self.assertEqual(check.details,
+                         {'first': 'ok', 'second': 'FAILED'})
+        self.assertEqual(check.as_dict(),
+                         {'status': 'FAILED', 'details': check.details})
+
+    def test_previous_result_is_kept_while_rerunning(self):
+        check = BlockingListHealthCheck()
+        check.run()
+        previous = check.as_dict()
+
+        thread = self.start_run(check)
+        try:
+            self.assertEqual(check.as_dict(), previous)
+            self.assertEqual(check.details, previous['details'])
+        finally:
+            check.release.set()
+            thread.join()
+
+    def test_result_of_concurrent_runs_is_always_complete(self):
+        check = BlockingListHealthCheck(items=('first', 'second'))
+        check.block = False
+        check.run()
+
+        stop = threading.Event()
+
+        def rerun():
+            while not stop.is_set():
+                check.run()
+
+        thread = threading.Thread(target=rerun)
+        thread.start()
+        try:
+            for _ in range(200):
+                result = check.as_dict()
+                self.assertEqual(
+                    sorted(result['details']), ['first', 'second'])
+                self.assertEqual(result['status'], 'FAILED')
+        finally:
+            stop.set()
+            thread.join()
 
 
 class TestFilesExistHealthCheck(TestCase):

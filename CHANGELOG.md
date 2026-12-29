@@ -1,5 +1,12 @@
 # [Changelog](https://github.com/yola/healthcheck)
 
+## Unreleased
+* Publish the result of a run in one step, so a check shared between threads
+  no longer reports "ok" with no details while its items are still checked
+  (#27). `run()` of `ListHealthCheck` now collects the result locally and
+  stores it with `HealthCheck._set_result()`; `is_ok`, `details` and
+  `as_dict()` read a consistent snapshot of the last finished run.
+
 ## 0.1.4
 * Drop Python 3.4.
 * Add support for Python 3.5 and 3.6.
